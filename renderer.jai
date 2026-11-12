@@ -560,7 +560,9 @@ uniform sampler2D bitmap;
 
 out vec2 dstSize;
 out vec2 uv;
-out vec2 localQuadUv;
+// centroid: with MSAA a partially covered edge pixel is otherwise shaded at its centre even when that lies
+// outside the quad, which extrapolates localQuadUv past the edge so the SDF fades out samples that are covered
+centroid out vec2 localQuadUv;
 out vec4 color;
 out vec4 cornerRadii;
 out float edgeSoftness;
@@ -613,7 +615,7 @@ uniform sampler2D bitmap;
 
 in vec2 dstSize;
 in vec2 uv;
-in vec2 localQuadUv;
+centroid in vec2 localQuadUv;
 in vec4 color;
 in vec4 cornerRadii;
 in float edgeSoftness;
