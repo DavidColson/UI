@@ -8,13 +8,19 @@ RendererState :: struct {
 	vao: GLuint;
 	standardProgram: GLuint;
 	textProgram: GLuint;
-	resolutionUniformLocation: [2]GLint;
+	resolutionUniformLocation: [3]GLint;
 	whiteDefaultTex: GLuint;
 
     instances: [..] Instance;
 	numInstances: s32;
 
-	MAX_GROUPS :: 256;
+	meshVbo: GLuint;
+	meshVao: GLuint;
+	meshProgram: GLuint;
+	meshVertices: [..] MeshVertex;
+	numMeshVertices: s32;
+
+	MAX_GROUPS :: 1024;
 	groups: [MAX_GROUPS]Group;
 	numGroups: s32;
 
@@ -29,11 +35,20 @@ renderState: RendererState;
 Shader :: enum {
 	RECTS;
 	TEXT;
+	MESH;
+}
+
+GroupKind :: enum {
+	INSTANCED;
+	MESH;
 }
 
 Group :: struct {
-	instanceStart: s32;
+	kind: GroupKind;
+	instanceStart: s32; // used when kind == .INSTANCED
 	instanceEnd: s32;
+	vertexStart: s32; // used when kind == .MESH
+	vertexEnd: s32;
 	texture: *Bitmap;
 	shader: GLuint;
 	scissorRect: Rect;
@@ -49,6 +64,15 @@ Instance :: struct {
 	angle: float = 0.0;
 	texture: *Bitmap = null;
 	shader: Shader;
+}
+
+// Raw mesh vertex for submit_mesh. Unlike Instance, pos is per-vertex screen
+// space (not a per-instance rect+rotation), and uv is normalized [0,1], not
+// pixel space.
+MeshVertex :: struct {
+	pos: Vector2;
+	uv: Vector2 = .{0.0, 0.0};
+	color: Vector4 = .{1.0, 1.0, 1.0, 1.0};
 }
 
 Bitmap :: struct {
@@ -92,9 +116,11 @@ init_renderer :: (_window: Window_Type, width: s32, height: s32) {
 	{
 		standardProgram = get_shader_program(VERTEX_SHADER, FRAGMENT_SHADER, .[]);
 		textProgram = get_shader_program(VERTEX_SHADER, FRAGMENT_SHADER_TEXT, .[]);
+		meshProgram = get_shader_program(MESH_VERTEX_SHADER, MESH_FRAGMENT_SHADER, .[]);
 
 		resolutionUniformLocation[Shader.RECTS] = glGetUniformLocation(standardProgram, "resolution");
 		resolutionUniformLocation[Shader.TEXT] = glGetUniformLocation(textProgram, "resolution");
+		resolutionUniformLocation[Shader.MESH] = glGetUniformLocation(meshProgram, "resolution");
 	}
 	// setup the VAO
 	{
@@ -146,6 +172,33 @@ init_renderer :: (_window: Window_Type, width: s32, height: s32) {
 		DumpGLErrors("vao");
 	}
 
+	// setup the mesh VAO (non-instanced, raw vertex stream for submit_mesh)
+	{
+		glGenVertexArrays(1, *meshVao);
+		glGenBuffers(1, *meshVbo);
+
+		glBindVertexArray(meshVao);
+		glBindBuffer(GL_ARRAY_BUFFER, meshVbo);
+
+		T :: MeshVertex;
+		stride : u32 = size_of(T);
+		offset: *T: null;
+
+		// pos
+		glEnableVertexAttribArray(0);
+		glVertexAttribPointer(0, 2, GL_FLOAT, xx false, stride, xx *offset.pos);
+
+		// uv
+		glEnableVertexAttribArray(1);
+		glVertexAttribPointer(1, 2, GL_FLOAT, xx false, stride, xx *offset.uv);
+
+		// color
+		glEnableVertexAttribArray(2);
+		glVertexAttribPointer(2, 4, GL_FLOAT, xx false, stride, xx *offset.color);
+
+		DumpGLErrors("meshVao");
+	}
+
 	// create default white texture
 	{
 		glGenTextures(1, *whiteDefaultTex);
@@ -178,11 +231,15 @@ render_frame :: (clearColor: Vector4) {
 	if numGroups == 0 then return;
 
 	// end the final group
-	groups[numGroups-1].instanceEnd = numInstances;
+	close_current_group();
 
-	glBindVertexArray(vao);
 	glBindBuffer(GL_ARRAY_BUFFER, instanceVbo);
 	glBufferData(GL_ARRAY_BUFFER, size_of(Instance) * numInstances, instances.data, GL_STREAM_DRAW);
+
+	if numMeshVertices > 0 {
+		glBindBuffer(GL_ARRAY_BUFFER, meshVbo);
+		glBufferData(GL_ARRAY_BUFFER, size_of(MeshVertex) * numMeshVertices, meshVertices.data, GL_STREAM_DRAW);
+	}
 
 	for 0..numGroups-1 {
 		group := *groups[it];
@@ -196,6 +253,10 @@ render_frame :: (clearColor: Vector4) {
 		if group.shader == textProgram {
 			glBlendFunc(GL_SRC1_COLOR, GL_ONE_MINUS_SRC1_COLOR);  
 			glUniform2f(resolutionUniformLocation[Shader.TEXT], xx windowWidth, xx windowHeight);
+		}
+		else if group.shader == meshProgram {
+			glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+			glUniform2f(resolutionUniformLocation[Shader.MESH], xx windowWidth, xx windowHeight);
 		}
 		else {
 			glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);  
@@ -214,14 +275,24 @@ render_frame :: (clearColor: Vector4) {
 			glBindTexture(GL_TEXTURE_2D, group.texture.texHandle);
 		}
 
-		count := group.instanceEnd - group.instanceStart;
-		glDrawArraysInstancedBaseInstance(GL_TRIANGLES, 0, 6, xx count, xx group.instanceStart);
+		if group.kind == .INSTANCED {
+			glBindVertexArray(vao);
+			count := group.instanceEnd - group.instanceStart;
+			glDrawArraysInstancedBaseInstance(GL_TRIANGLES, 0, 6, xx count, xx group.instanceStart);
+		}
+		else {
+			glBindVertexArray(meshVao);
+			count := group.vertexEnd - group.vertexStart;
+			glDrawArrays(GL_TRIANGLES, xx group.vertexStart, xx count);
+		}
 	}
 
 	swap_buffers(window);
 
 	array_reset_keeping_memory(*instances);
 	numInstances = 0;
+	array_reset_keeping_memory(*meshVertices);
+	numMeshVertices = 0;
 	numGroups = 0;
 }
 
@@ -243,36 +314,64 @@ pop_scissors :: () {
 
 submit_instance :: (instance: Instance) {
 	using renderState;
-	if numInstances == 0 {
+
+	shaderHandle := standardProgram;
+	if instance.shader == .TEXT then shaderHandle = textProgram;
+
+	if needs_new_group(.INSTANCED, instance.texture, shaderHandle) {
 		shouldDraw, scissor := calculate_active_scissor();
 		if shouldDraw == false return;
 
-		// start a new group
-		shaderHandle := standardProgram;
-		if instance.shader == .TEXT then shaderHandle = textProgram;
-		groups[numGroups] = .{numInstances, 0, instance.texture, shaderHandle, scissor};
-		numGroups += 1;
-	}
-	if numInstances && (
-		// conditions to start new group
-		setScissor ||
-		instance.texture != instances[numInstances-1].texture ||
-		instance.shader != instances[numInstances-1].shader) {
-
-		shouldDraw, scissor := calculate_active_scissor();
-		if shouldDraw == false return;
-
-		// end previous group
-		groups[numGroups-1].instanceEnd = numInstances;
-		// start new group
-		shaderHandle := standardProgram;
-		if instance.shader == .TEXT then shaderHandle = textProgram;
-		groups[numGroups] = .{numInstances, 0, instance.texture, shaderHandle, scissor};
+		close_current_group();
+		assert(numGroups < MAX_GROUPS, "Ran out of render groups");
+		groups[numGroups] = .{kind=.INSTANCED, instanceStart=numInstances, texture=instance.texture, shader=shaderHandle, scissorRect=scissor};
 		numGroups += 1;
 		setScissor = false;
 	}
 	array_add(*instances, instance);
 	numInstances += 1;
+}
+
+// Draws an arbitrary triangle list (3 vertices per triangle) in screen space
+submit_mesh :: (vertices: []MeshVertex, texture: *Bitmap = null) {
+	using renderState;
+	if vertices.count == 0 return;
+
+	if needs_new_group(.MESH, texture, meshProgram) {
+		shouldDraw, scissor := calculate_active_scissor();
+		if shouldDraw == false return;
+
+		close_current_group();
+		assert(numGroups < MAX_GROUPS, "Ran out of render groups");
+		groups[numGroups] = .{kind=.MESH, vertexStart=numMeshVertices, texture=texture, shader=meshProgram, scissorRect=scissor};
+		numGroups += 1;
+		setScissor = false;
+	}
+	for vertices array_add(*meshVertices, it);
+	numMeshVertices += cast(s32, vertices.count);
+}
+
+// Writes 6 vertices (two triangles) to outVerts, forming a quad of the given thickness from p0 to p1
+add_line_segment :: (outVerts: *MeshVertex, p0: Vector2, p1: Vector2, thickness: float, color: Vector4) {
+	dx := p1.x - p0.x;
+	dy := p1.y - p0.y;
+	len := sqrt(dx*dx + dy*dy);
+	if len < 0.00001 return;
+
+	nx := -dy / len * (thickness * 0.5);
+	ny :=  dx / len * (thickness * 0.5);
+
+	a := Vector2.{p0.x + nx, p0.y + ny};
+	b := Vector2.{p1.x + nx, p1.y + ny};
+	c := Vector2.{p1.x - nx, p1.y - ny};
+	d := Vector2.{p0.x - nx, p0.y - ny};
+
+	outVerts[0] = .{pos=a, color=color};
+	outVerts[1] = .{pos=b, color=color};
+	outVerts[2] = .{pos=c, color=color};
+	outVerts[3] = .{pos=a, color=color};
+	outVerts[4] = .{pos=c, color=color};
+	outVerts[5] = .{pos=d, color=color};
 }
 
 resize_backbuffer :: (width: s32, height: s32) {
@@ -342,6 +441,27 @@ swap_buffers :: (window: Window_Type) {
 
 #if OS == .WINDOWS {
 	#import "Windows";
+}
+
+needs_new_group :: (kind: GroupKind, texture: *Bitmap, shader: GLuint) -> bool {
+	using renderState;
+	if numGroups == 0 return true;
+	if setScissor return true;
+
+	last := groups[numGroups-1];
+	if last.kind != kind return true;
+	if last.texture != texture return true;
+	if last.shader != shader return true;
+	return false;
+}
+
+close_current_group :: () {
+	using renderState;
+	if numGroups == 0 return;
+
+	group := *groups[numGroups-1];
+	if group.kind == .INSTANCED then group.instanceEnd = numInstances;
+	else group.vertexEnd = numMeshVertices;
 }
 
 calculate_active_scissor :: () -> bool, Rect {
@@ -440,6 +560,7 @@ uniform sampler2D bitmap;
 
 out vec2 dstSize;
 out vec2 uv;
+out vec2 localQuadUv;
 out vec4 color;
 out vec4 cornerRadii;
 out float edgeSoftness;
@@ -455,6 +576,10 @@ void main()
         vec2( 1.0,  1.0),
         vec2( 0.0,  1.0)
     );
+
+	// position within the quad, independent of srcRect, used for the SDF in the fragment shader
+	// (y flipped to match uv's convention, which keeps per corner radii in the same corners)
+	localQuadUv = vec2(quadVerts[gl_VertexID].x, 1.0 - quadVerts[gl_VertexID].y);
 
 	vec2 pivotShift = vec2(0.5, 0.5);
 	mat2 rotate = mat2(cos(angle), -sin(angle), sin(angle), cos(angle));
@@ -488,6 +613,7 @@ uniform sampler2D bitmap;
 
 in vec2 dstSize;
 in vec2 uv;
+in vec2 localQuadUv;
 in vec4 color;
 in vec4 cornerRadii;
 in float edgeSoftness;
@@ -503,10 +629,12 @@ float sdfRoundedBox(vec2 pt, vec2 halfDimensions, vec4 radii)
 
 void main()
 {
-    fragmentColor = color * texture(bitmap, uv);
+	// uv is in texel space (srcRect is in pixels), so normalize it before sampling
+	vec2 texSize = textureSize(bitmap, 0);
+    fragmentColor = color * texture(bitmap, uv / texSize);
 
 	vec2 softnessPadding = vec2(max(0, edgeSoftness-1), max(0, edgeSoftness-1));
-	vec2 pt = (uv - vec2(0.5, 0.5)) * dstSize; 
+	vec2 pt = (localQuadUv - vec2(0.5, 0.5)) * dstSize;
 	vec2 halfSize = (dstSize/2) - softnessPadding;
 
 	float borderFactor = 1.0;
@@ -559,4 +687,41 @@ void main()
 	blendWeights = vec4(pixelCoverages * color.a, color.a);
 
 } 
+END
+
+MESH_VERTEX_SHADER :: #string END
+layout (location = 0) in vec2 inPos;
+layout (location = 1) in vec2 inUv;
+layout (location = 2) in vec4 inColor;
+
+uniform vec2 resolution;
+
+out vec2 uv;
+out vec4 color;
+
+void main()
+{
+	vec2 pos;
+	pos.x = (inPos.x / resolution.x) * 2.0 - 1.0;
+	pos.y = 1.0 - (inPos.y / resolution.y) * 2.0;
+
+	gl_Position = vec4(pos, 0.0, 1.0);
+
+	uv = inUv;
+	color = inColor;
+}
+END
+
+MESH_FRAGMENT_SHADER :: #string END
+layout(location = 0, index = 0) out vec4 fragmentColor;
+
+uniform sampler2D bitmap;
+
+in vec2 uv;
+in vec4 color;
+
+void main()
+{
+	fragmentColor = color * texture(bitmap, uv);
+}
 END
