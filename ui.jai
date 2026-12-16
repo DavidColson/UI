@@ -1271,7 +1271,9 @@ text_input_behaviour :: (box: *UIBox) -> bool {
 		text := string.{textInputData.text.count, textInputData.text.data};
 		run := generate_text_run(text, xx box.fontSize, box.font, stopAtWidth=mouseX,,temp);
 		column := ifx run.byteOffsets.count > 0 then run.byteOffsets[run.byteOffsets.count-1] else 0;
-		textInputData.cursor = xx min(text.count-1, column);
+		// clamped to text.count (not count-1) so the cursor can sit after the last character,
+		// and so an empty input doesn't get a cursor of -1
+		textInputData.cursor = xx clamp(cast(s64) column, 0, text.count);
 	}
 	
 	// Do mouse behaviour stuff
