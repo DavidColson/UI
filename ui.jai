@@ -49,8 +49,10 @@ UIBox :: struct {
 	focusHot: UIFocus;
 	focusActive: UIFocus;
 	textRun: TextRun;
+	textLines: []TextLine; // set during layout for WRAP_TEXT boxes
 	fixedPosition: [UIAxis.COUNT]float; // parent relative
 	fixedSize: [UIAxis.COUNT]float;
+	minSize: [UIAxis.COUNT]float; // smallest this box can be compressed to when its parent overflows
 	childCount: s32;
 	rect: Rect; // final rect for rendering
 
@@ -204,6 +206,7 @@ UIBoxFlags :: enum_flags {
 	FIXED_WIDTH;
 	FIXED_HEIGHT;
 	CLIP_CONTENTS;
+	WRAP_TEXT; // text wraps to the box's width, and a text_content() width may be compressed down to the longest word
 }
 
 UIFocus :: enum {
@@ -367,6 +370,8 @@ box :: (parent: *UIBox, key: UIKey = ui_key_nil) -> *UIBox {
 	box.childCount = 0;
 	box.fixedPosition = .[0,0];
 	box.fixedSize = .[0,0];
+	box.minSize = .[0,0];
+	box.textLines = .[];
 	box.key = key;
 	box.lastTouchedFrame = uiState.frameIndex;
 
@@ -866,9 +871,10 @@ hex_to_color_vec4 :: (src_hex: string) -> Vector4 {
 // Widgets
 // ------------------
 
-text :: (parent: *UIBox, text: string) -> *UIBox {
+text :: (parent: *UIBox, text: string, wrap := false) -> *UIBox {
 	label := box(parent);
 	add_flags(label, .DRAW_TEXT);
+	if wrap then add_flags(label, .WRAP_TEXT);
 	set_text(label, text);
 	set_size(label, text_content(), text_content());
 	return label;
@@ -879,9 +885,10 @@ text :: (parent: *UIBox, textFormat: string, args: ..Any) -> *UIBox {
 }
 
 // Text where the highlighted ranges are drawn in the textHighlight colour, i.e. fuzzy search matches
-highlighted_text :: (parent: *UIBox, text: string, highlights: []TextHighlight) -> *UIBox {
+highlighted_text :: (parent: *UIBox, text: string, highlights: []TextHighlight, wrap := false) -> *UIBox {
 	label := box(parent);
 	add_flags(label, .DRAW_TEXT_HIGHLIGHTS);
+	if wrap then add_flags(label, .WRAP_TEXT);
 	set_text(label, text);
 	set_text_highlights(label, highlights);
 	set_size(label, text_content(), text_content());
@@ -1582,7 +1589,7 @@ fixed :: (pixels: float) -> UISize { return .{type=.FIXED, min=pixels, max=pixel
 fit :: (min: float = 0.0, max: float=0.0) -> UISize { return .{type=.FIT, min=min, max=max};}
 grow :: (min: float = 0.0, max: float=0.0) -> UISize { return .{type=.GROW, min=min, max=max};}
 percent :: (percent: float) -> UISize { return .{type=.PERCENT, percent=percent};}
-text_content :: () -> UISize { return .{type=.TEXT};}
+text_content :: (max: float = 0.0) -> UISize { return .{type=.TEXT, max=max};}
 
 em :: (size: float, fontSize: float = 0.0) -> float { return ifx fontSize == 0.0 then size*uiState.fontSize else size*fontSize; }
 
@@ -1627,41 +1634,11 @@ render_ui_recursive :: (box: *UIBox) {
 	}
 
 	if box.flags & .DRAW_TEXT {
-		// find position of text?
-		box.textRun = generate_text_run(box.text, xx box.fontSize, box.font,,temp);
-		metrics := get_font_metrics(box.font, xx box.fontSize);
-		yPos := floor(box.rect.y + box.rect.h/2.0) + floor(box.fontSize/2.0) - 1.0;
-		xPos := box.rect.x;
-
-		if box.textAlignment == {
-			case .LEFT;
-				xPos += box.textPadding;
-			case .CENTER;
-				xPos = box.rect.x + Min((box.rect.w/2.0) - box.textRun.width/2.0, box.rect.w);
-			case .RIGHT;
-				xPos = box.rect.x + Min(box.rect.w - box.textRun.width - box.textPadding, box.rect.w);
-		}
-		xPos = floor(xPos);
-		draw_text_run(box.textRun, xPos, yPos, box.colours.text);
+		draw_box_text(box, highlights=false);
 	}
 
 	if box.flags & .DRAW_TEXT_HIGHLIGHTS {
-		// find position of text?
-		box.textRun = generate_text_run(box.text, xx box.fontSize, box.font,,temp);
-		metrics := get_font_metrics(box.font, xx box.fontSize);
-		yPos := floor(box.rect.y + box.rect.h/2.0) + floor(box.fontSize/2.0) - 1.0;
-		xPos := box.rect.x;
-
-		if box.textAlignment == {
-			case .LEFT;
-				xPos += box.textPadding;
-			case .CENTER;
-				xPos = box.rect.x + Min((box.rect.w/2.0) - box.textRun.width/2.0, box.rect.w);
-			case .RIGHT;
-				xPos = box.rect.x + Min(box.rect.w - box.textRun.width - box.textPadding, box.rect.w);
-		}
-		xPos = floor(xPos);
-		draw_text_run_highlights(box.textRun, xPos, yPos, box.textHighlights, box.colours.text, box.colours.textHighlight);
+		draw_box_text(box, highlights=true);
 	}
 
 	if box.customDrawFunction {
@@ -1716,6 +1693,45 @@ render_ui_recursive :: (box: *UIBox) {
 	}
 }
 
+// x position for a line of text of the given width in the box, according to it's text alignment
+aligned_text_x :: (box: *UIBox, width: float) -> float {
+	xPos := box.rect.x;
+	if box.textAlignment == {
+		case .LEFT;
+			xPos += box.textPadding;
+		case .CENTER;
+			xPos = box.rect.x + Min((box.rect.w/2.0) - width/2.0, box.rect.w);
+		case .RIGHT;
+			xPos = box.rect.x + Min(box.rect.w - width - box.textPadding, box.rect.w);
+	}
+	return floor(xPos);
+}
+
+draw_box_text :: (box: *UIBox, highlights: bool) {
+	// baseline of a single line vertically centred in the box
+	yPos := floor(box.rect.y + box.rect.h/2.0) + floor(box.fontSize/2.0) - 1.0;
+
+	if box.textLines.count <= 1 {
+		box.textRun = generate_text_run(box.text, xx box.fontSize, box.font,,temp);
+		xPos := aligned_text_x(box, box.textRun.width);
+		if highlights then draw_text_run_highlights(box.textRun, xPos, yPos, box.textHighlights, box.colours.text, box.colours.textHighlight);
+		else draw_text_run(box.textRun, xPos, yPos, box.colours.text);
+		return;
+	}
+
+	// wrapped text, the block of lines is vertically centred
+	metrics := get_font_metrics(box.font, xx box.fontSize);
+	yPos -= floor((box.textLines.count - 1) * metrics.lineSpacing / 2.0);
+	for line: box.textLines {
+		lineText := string.{line.count, box.text.data + line.start};
+		run := generate_text_run(lineText, xx box.fontSize, box.font,,temp);
+		xPos := aligned_text_x(box, line.width);
+		if highlights then draw_text_run_highlights(run, xPos, yPos, box.textHighlights, box.colours.text, box.colours.textHighlight, line.firstCodepoint);
+		else draw_text_run(run, xPos, yPos, box.colours.text);
+		yPos += metrics.lineSpacing;
+	}
+}
+
 // Layout algorithm
 
 set_rect_from_fixed :: (box: *UIBox) {
@@ -1739,19 +1755,40 @@ compute_standalone_sizes :: (root: *UIBox, axis: UIAxis) {
 		assert(sizeType != .GROW && sizeType != .PERCENT, "Grow and percent sized boxes cannot be floating, they need some defined size");
 	}
 
-	if root.layout.size[axis].type == {
+	// The X pass is fully complete before the Y pass starts, so wrapped text knows its final width here
+	wraps := (root.flags & .WRAP_TEXT) != 0;
+	if wraps && axis == .Y {
+		availableWidth := root.fixedSize[UIAxis.X] - root.textPadding * 2;
+		root.textLines = wrap_text(root.text, xx root.fontSize, root.font, availableWidth);
+	}
+
+	size := root.layout.size[axis];
+	if size.type == {
 		case .FIXED;
-			root.fixedSize[axis] = root.layout.size[axis].min;
+			root.fixedSize[axis] = size.min;
+			root.minSize[axis] = size.min;
 		case .TEXT;
-			root.textRun = generate_text_run(root.text, xx root.fontSize, root.font,,temp);
-			textSize := 0.0;
 			if axis == .X {
-				textSize = root.textRun.width;
+				root.textRun = generate_text_run(root.text, xx root.fontSize, root.font,,temp);
+				root.fixedSize[axis] = root.textRun.width + root.textPadding * 2;
+				if wraps {
+					if size.max != 0.0 then root.fixedSize[axis] = min(root.fixedSize[axis], size.max);
+					longestWord := longest_word_width(root.text, xx root.fontSize, root.font) + root.textPadding * 2;
+					root.minSize[axis] = min(longestWord, root.fixedSize[axis]);
+				}
+				else {
+					root.minSize[axis] = root.fixedSize[axis];
+				}
 			}
 			else {
-				textSize = root.fontSize;
+				textHeight := root.fontSize;
+				if root.textLines.count > 1 {
+					metrics := get_font_metrics(root.font, xx root.fontSize);
+					textHeight += (root.textLines.count - 1) * metrics.lineSpacing;
+				}
+				root.fixedSize[axis] = textHeight + root.textPadding * 2;
+				root.minSize[axis] = root.fixedSize[axis];
 			}
-			root.fixedSize[axis] = textSize + root.textPadding * 2;
 		case;
 	}
 
@@ -1846,6 +1883,8 @@ compute_upward_dependant_sizes :: (root: *UIBox, axis: UIAxis) {
 		}
 	}
 
+	compress_children(root, axis, remainingSpace);
+
 	// Finally continue the chain of computation to the dependant children
 	child = root.head;
 	while child {
@@ -1854,7 +1893,70 @@ compute_upward_dependant_sizes :: (root: *UIBox, axis: UIAxis) {
 	}
 }
 
-compute_downward_dependant_sizes :: (root: *UIBox, axis: UIAxis) { 
+// When the children overflow the box, shrink the compressible ones (fit boxes and wrapped text) towards their
+// minimum sizes. Grow boxes don't need this, they only ever take space that's left over. Compressed fit boxes then
+// compress their own children as the upward pass recurses into them.
+// remainingSpace is as computed in compute_upward_dependant_sizes: on the layout axis it's what's left after all
+// the children, off axis it's just the space inside the padding
+compress_children :: (root: *UIBox, axis: UIAxis, remainingSpace: float) {
+	floating := ifx axis == .X then UIBoxFlags.FLOATING_X else .FLOATING_Y;
+	is_compressible :: (child: *UIBox, axis: UIAxis, floating: UIBoxFlags) -> bool {
+		type := child.layout.size[axis].type;
+		return !(child.flags & floating)
+			&& (type == .FIT || (type == .TEXT && (child.flags & .WRAP_TEXT) != 0))
+			&& child.fixedSize[axis] > child.minSize[axis];
+	}
+
+	if root.layout.childLayoutAxis != axis {
+		// off axis, each child just has to fit inside us on it's own
+		child := root.head;
+		while child {
+			if is_compressible(child, axis, floating) && child.fixedSize[axis] > remainingSpace {
+				child.fixedSize[axis] = max(remainingSpace, child.minSize[axis]);
+			}
+			child = child.next;
+		}
+		return;
+	}
+
+	if remainingSpace >= 0.0 return;
+
+	compressibleBoxes: [..]*UIBox;
+	compressibleBoxes.allocator = temp;
+	child := root.head;
+	while child {
+		if is_compressible(child, axis, floating) then array_add(*compressibleBoxes, child);
+		child = child.next;
+	}
+
+	// Mirror of growing, shrink the largest boxes down towards the second largest until the overflow is gone
+	// or everything is at it's minimum size
+	deficit := -remainingSpace;
+	while deficit > 0.01 && compressibleBoxes.count > 0 {
+		largestSize := compressibleBoxes[0].fixedSize[axis];
+		for compressibleBoxes largestSize = max(largestSize, it.fixedSize[axis]);
+
+		secondLargest := -FLOAT32_INFINITY;
+		numLargest := 0;
+		for compressibleBoxes {
+			if it.fixedSize[axis] == largestSize then numLargest += 1;
+			else secondLargest = max(secondLargest, it.fixedSize[axis]);
+		}
+
+		spaceToRemove := deficit / numLargest;
+		if numLargest < compressibleBoxes.count then spaceToRemove = min(spaceToRemove, largestSize - secondLargest);
+
+		for compressibleBoxes {
+			if it.fixedSize[axis] != largestSize continue;
+			prevSize := it.fixedSize[axis];
+			it.fixedSize[axis] = max(prevSize - spaceToRemove, it.minSize[axis]);
+			deficit -= prevSize - it.fixedSize[axis];
+			if it.fixedSize[axis] <= it.minSize[axis] then remove it;
+		}
+	}
+}
+
+compute_downward_dependant_sizes :: (root: *UIBox, axis: UIAxis) {
 	// recurse children first as we depend on them
 	first := root.head;
 	while first {
@@ -1863,14 +1965,32 @@ compute_downward_dependant_sizes :: (root: *UIBox, axis: UIAxis) {
 	}
 
 	size := root.layout.size[axis];
+	floating := ifx axis == .X then UIBoxFlags.FLOATING_X else .FLOATING_Y;
+	padding := root.layout.padding.component[axis*2] + root.layout.padding.component[axis*2+1];
+	gaps := ifx root.layout.childLayoutAxis == axis then root.layout.childGap * (root.childCount-1) else 0.0;
+
+	// the smallest the children can be compressed to, which limits how far this box can be compressed
+	if size.type == .FIT || size.type == .GROW {
+		contentMin := 0.0;
+		if !(root.flags & .CLIP_CONTENTS) { // clipped content is allowed to overflow (i.e. scroll), so doesn't hold the box open
+			child := root.head;
+			while child {
+				if !(child.flags & floating) {
+					if root.layout.childLayoutAxis == axis then contentMin += child.minSize[axis];
+					else contentMin = max(contentMin, child.minSize[axis]);
+				}
+				child = child.next;
+			}
+			contentMin += padding + gaps;
+		}
+		root.minSize[axis] = max(size.min, contentMin);
+	}
+
 	if size.type == {
 		case .FIT;
 			sum := 0.0;
 			child := root.head;
 			while child {
-				floating := UIBoxFlags.FLOATING_X;
-				if axis == .Y then floating = .FLOATING_Y; 
-
 				if !(child.flags & floating) {
 					if root.layout.childLayoutAxis == axis {
 						sum += child.fixedSize[axis];
@@ -1881,11 +2001,7 @@ compute_downward_dependant_sizes :: (root: *UIBox, axis: UIAxis) {
 				}
 				child = child.next;
 			}
-			padding := root.layout.padding.component[axis*2] + root.layout.padding.component[axis*2+1];
-			root.fixedSize[axis] = sum + padding;
-			if root.layout.childLayoutAxis == axis {
-				root.fixedSize[axis] += root.layout.childGap * (root.childCount-1);
-			}
+			root.fixedSize[axis] = sum + padding + gaps;
 
 			// apply limits
 			if size.min != 0.0 && size.max != 0.0 {
@@ -1897,6 +2013,9 @@ compute_downward_dependant_sizes :: (root: *UIBox, axis: UIAxis) {
 			else if size.min != 0.0 && size.max == 0.0 {
 				root.fixedSize[axis] = max(root.fixedSize[axis], root.layout.size[axis].min);
 			}
+
+			// i.e. a max limit, or grow children (which have no size yet) can leave us smaller than our content minimum
+			root.minSize[axis] = min(root.minSize[axis], root.fixedSize[axis]);
 		case;
 	}
 }

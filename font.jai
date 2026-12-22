@@ -48,10 +48,19 @@ GlyphData :: struct {
 TextRun :: struct {
 	instances: []Instance;
 	byteOffsets: []s32;
-	 
+	penX: []float; // pen position at the start of each codepoint (after kerning), the end of the run is width
+
 	// in pixels
 	height: float;
-	width: float; 
+	width: float;
+}
+
+// A line of wrapped text, a byte range into the original string
+TextLine :: struct {
+	start: s32; // byte offset
+	count: s32; // bytes
+	firstCodepoint: s32; // codepoint index of the line start in the whole text, for highlights
+	width: float; // excluding trailing whitespace
 }
 
 init_font_cache :: () {
@@ -181,6 +190,7 @@ generate_text_run :: (text: string, size: int, font: *Font, startCol := 0, stopA
 	result.height = 0;
 	result.instances = NewArray(nCodepoints,Instance);
 	result.byteOffsets = NewArray(nCodepoints,s32);
+	result.penX = NewArray(nCodepoints,float);
 
 	textCopy = text;
 	prevGlyphIndex: u32 = 0;
@@ -216,6 +226,7 @@ generate_text_run :: (text: string, size: int, font: *Font, startCol := 0, stopA
 			};
 
 			result.byteOffsets[i] = xx byteOffsetCounter;
+			result.penX[i] = x;
 
 			// tab handling
 			width: float;
@@ -236,16 +247,103 @@ generate_text_run :: (text: string, size: int, font: *Font, startCol := 0, stopA
 			prevGlyphIndex = glyphIndex;
 
 		}
+		else {
+			result.byteOffsets[i] = xx byteOffsetCounter;
+			result.penX[i] = x;
+		}
 		byteOffsetCounter += bytes;
 		i += 1;
 
 		if result.width >= stopAtWidth {
 			result.instances.count = i;
 			result.byteOffsets.count = i;
+			result.penX.count = i;
 			break;
 		}
 	}
 	return result;
+}
+
+// Breaks text into lines no wider than maxWidth, preferring to break at spaces. Words wider than maxWidth are
+// broken mid word, and "\n" always starts a new line. Always returns at least one line.
+wrap_text :: (text: string, size: int, font: *Font, maxWidth: float) -> []TextLine {
+	run := generate_text_run(text, size, font,,temp);
+	n := run.byteOffsets.count;
+
+	pen_x :: (i: int) -> float #expand { return ifx i < n then run.penX[i] else run.width; }
+	byte_at :: (i: int) -> s32 #expand { return ifx i < n then run.byteOffsets[i] else cast(s32) text.count; }
+	char_at :: (i: int) -> u8 #expand { return text[run.byteOffsets[i]]; }
+	is_hanging_space :: (c: u8) -> bool { return c == #char " " || c == #char "\t" || c == #char "\r"; }
+
+	lines: [..]TextLine;
+	lines.allocator = temp;
+
+	emit_line :: (start: int, end: int) #expand {
+		trimmedEnd := end;
+		while trimmedEnd > start && is_hanging_space(char_at(trimmedEnd-1)) trimmedEnd -= 1;
+		line := array_add(*lines);
+		line.start = byte_at(start);
+		line.count = byte_at(end) - line.start;
+		line.firstCodepoint = xx start;
+		line.width = pen_x(trimmedEnd) - pen_x(start);
+	}
+
+	lineStart := 0;
+	lastBreak := -1; // codepoint index of the last space on this line, the preferred place to break
+	for i: 0..n-1 {
+		c := char_at(i);
+		if c == #char "\n" {
+			emit_line(lineStart, i);
+			lineStart = i + 1;
+			lastBreak = -1;
+			continue;
+		}
+
+		// spaces hang off the end of a line, so they never cause a break themselves
+		if is_hanging_space(c) {
+			lastBreak = i;
+			continue;
+		}
+
+		if pen_x(i + 1) - pen_x(lineStart) > maxWidth && i > lineStart {
+			if lastBreak >= lineStart {
+				emit_line(lineStart, lastBreak + 1);
+				lineStart = lastBreak + 1;
+			}
+			else {
+				// the word doesn't fit on a line by itself, break it here
+				emit_line(lineStart, i);
+				lineStart = i;
+			}
+			lastBreak = -1;
+		}
+	}
+	emit_line(lineStart, n);
+
+	return lines;
+}
+
+// Width of the widest unbreakable word, the narrowest wrapped text can get before words get broken
+longest_word_width :: (text: string, size: int, font: *Font) -> float {
+	run := generate_text_run(text, size, font,,temp);
+	n := run.byteOffsets.count;
+
+	longest := 0.0;
+	wordStart := -1;
+	for i: 0..n {
+		isSpace := true;
+		if i < n {
+			c := text[run.byteOffsets[i]];
+			isSpace = c == #char " " || c == #char "\t" || c == #char "\r" || c == #char "\n";
+		}
+		if !isSpace && wordStart < 0 then wordStart = i;
+		if isSpace && wordStart >= 0 {
+			endX := ifx i < n then run.penX[i] else run.width;
+			longest = max(longest, endX - run.penX[wordStart]);
+			wordStart = -1;
+		}
+	}
+	return longest;
 }
 
 draw_text_run :: (textRun: TextRun, x: float, y: float, color: Vector4) {
@@ -268,7 +366,9 @@ draw_text_run :: (textRun: TextRun, x: float, y: float, color: Vector4) {
 	}
 }
 
-draw_text_run_highlights :: (textRun: TextRun, x: float, y: float, highlights: []TextHighlight, color: Vector4, highlightColor: Vector4) {
+// codepointOffset is the index of the run's first codepoint within the text the highlights refer to,
+// i.e. the start of a line of wrapped text
+draw_text_run_highlights :: (textRun: TextRun, x: float, y: float, highlights: []TextHighlight, color: Vector4, highlightColor: Vector4, codepointOffset: s32 = 0) {
 
 	currHighlightIndex := 0;
 	currHighlight := TextHighlight.{};
@@ -281,7 +381,8 @@ draw_text_run_highlights :: (textRun: TextRun, x: float, y: float, highlights: [
 		instance.dstRect.x = round(x + instance.dstRect.x);
 		instance.dstRect.y = round(y + instance.dstRect.y);
 
-		if it_index >= currHighlight.end {
+		index := it_index + codepointOffset;
+		while index >= currHighlight.end && currHighlightIndex < highlights.count {
 			currHighlightIndex += 1;
 			if currHighlightIndex < highlights.count {
 				currHighlight = highlights[currHighlightIndex];
@@ -291,7 +392,7 @@ draw_text_run_highlights :: (textRun: TextRun, x: float, y: float, highlights: [
 			}
 		}
 
-		if it_index >= currHighlight.start && it_index < currHighlight.end {
+		if index >= currHighlight.start && index < currHighlight.end {
 			instance.color = highlightColor;
 		}
 		else {
