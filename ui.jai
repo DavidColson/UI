@@ -557,10 +557,17 @@ claims_active :: (box: *UIBox) -> bool {
 signal_from_box :: (box: *UIBox) -> UISignal {
 	signal: UISignal;
 
+    x, y, success := get_mouse_pointer_position(renderState.window, false);
+
 	// figure out if this box's parent is a floating root parent
 	isPopup: bool = false;
+	clippedAtCursor: bool = false; // parts of a box clipped away by a parent (i.e. scrolled out of view) can't be interacted with
 	parent: *UIBox = box.parent;
 	while parent {
+		// transient boxes don't know their rect until layout, so can't be tested against
+		if (parent.flags & .CLIP_CONTENTS) && parent.key != ui_key_nil && !contains_point(parent.rect, xx x, xx y) {
+			clippedAtCursor = true;
+		}
 		if parent == uiState.popupRoot {
 			isPopup = true;
 			break;
@@ -575,8 +582,7 @@ signal_from_box :: (box: *UIBox) -> UISignal {
 		if found then blacklistRect = contextMenu.rect;
 	}
 
-    x, y, success := get_mouse_pointer_position(renderState.window, false);
-	box_contains_cursor := !contains_point(blacklistRect, xx x, xx y) && contains_point(box.rect, xx x, xx y);
+	box_contains_cursor := !clippedAtCursor && !contains_point(blacklistRect, xx x, xx y) && contains_point(box.rect, xx x, xx y);
 	
 	if box_contains_cursor && uiState.hoverBoxKey == ui_key_nil {
 		signal.hovering = true;
@@ -1493,6 +1499,50 @@ scroll_bar :: (parent: *UIBox, key: UIKey, axis: UIAxis, scrollOffsetPct: float,
 	}
 }
 
+scrollable_container :: (parent: *UIBox, key: UIKey) -> *UIBox {
+	verticalPadding := em(0.4);
+
+	outerContainer := box(parent);
+	set_size(outerContainer, grow(), grow());
+
+	container := box(outerContainer, key);
+	add_flags(container, .CLIP_CONTENTS);
+	set_child_layout_axis(container, .Y);
+	set_size(container, grow(), grow());
+
+	// Holds the children at their full height. It floats so that the container doesn't try to compress it to fit
+	content := box(container, ui_key_child(key, "content"));
+	set_child_layout_axis(content, .Y);
+	set_size(content, grow(), fit());
+	set_padding(content, .{0,0, verticalPadding, verticalPadding});
+
+	// The children aren't declared yet, so these are the sizes from last frame's layout (0 on the first frame)
+	contentHeight := content.rect.h;
+	visibleHeight := container.rect.h;
+
+	// bounds are set before input handling, which clamps against them
+	container.viewBounds.y = min(visibleHeight - contentHeight, 0.0);
+	signal_from_box(container);
+
+	// bounds may have shrunk since last frame
+	container.viewOffset.y = clamp(container.viewOffset.y, container.viewBounds.y, 0);
+	container.viewOffsetTarget.y = clamp(container.viewOffsetTarget.y, container.viewBounds.y, 0);
+
+	if container.viewBounds.y != 0.0 {
+		scroll_bar(outerContainer,
+					ui_key_child(key, "scrollBar"),
+					.Y,
+					container.viewOffset.y/container.viewBounds.y,
+					contentHeight,
+					visibleHeight,
+					container.key);
+	}
+
+	// floating boxes ignore their parent's view offset, so apply it here, after the scroll bar may have changed it
+	set_fixed_y(content, container.viewOffset.y);
+	return content;
+}
+
 clipped_scrollable_container :: (parent: *UIBox, key: UIKey, height: float, elementHeight: float, numElements: int, selectedElement: *int = null) -> container: *UIBox, rangeStart: int, rangeEnd: int {
 	verticalPadding := em(0.4);
 
@@ -1551,7 +1601,7 @@ clipped_scrollable_container :: (parent: *UIBox, key: UIKey, height: float, elem
 					ui_key_child(key, "scrollBar"),
 					.Y,
 					container.viewOffset.y/container.viewBounds.y,
-					container.viewBounds.y,
+					numElements * elementHeight,
 					height,
 					container.key);
 	}
