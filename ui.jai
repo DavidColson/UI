@@ -1278,15 +1278,20 @@ text_input_behaviour :: (box: *UIBox) -> bool {
 
 	set_cursor_to_mouse_location :: (textInputData: *TextInputData, box: *UIBox) {
 		x, y, success := get_mouse_pointer_position(renderState.window, false);
-		mouseX := abs(box.viewOffset.x) + (cast(float, x) - box.rect.x);
-		mouseY := abs(box.viewOffset.y) + (cast(float, y) - box.rect.y);
+		// relative to the start of the text, see custom_draw_input_field
+		mouseX := abs(box.viewOffset.x) + (cast(float, x) - box.rect.x - box.textPadding);
 		
+		// the cursor goes to whichever side of a character the mouse is nearest, or after the last one
 		text := string.{textInputData.text.count, textInputData.text.data};
-		run := generate_text_run(text, xx box.fontSize, box.font, stopAtWidth=mouseX,,temp);
-		column := ifx run.byteOffsets.count > 0 then run.byteOffsets[run.byteOffsets.count-1] else 0;
-		// clamped to text.count (not count-1) so the cursor can sit after the last character,
-		// and so an empty input doesn't get a cursor of -1
-		textInputData.cursor = xx clamp(cast(s64) column, 0, text.count);
+		run := generate_text_run(text, xx box.fontSize, box.font,,temp);
+		textInputData.cursor = xx text.count;
+		for start, i: run.penX {
+			end := ifx i + 1 < run.penX.count then run.penX[i + 1] else run.width;
+			if mouseX < (start + end) / 2.0 {
+				textInputData.cursor = run.byteOffsets[i];
+				break;
+			}
+		}
 	}
 	
 	// Do mouse behaviour stuff
